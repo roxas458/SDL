@@ -1,4 +1,4 @@
-# Android diagnostics 0.2.0
+# Android diagnostics 0.3.0
 
 Independent AI-assisted fork-only experiment; not for upstream submission.
 The original SDL implementation, Java glue and Android template remain unchanged.
@@ -28,9 +28,9 @@ The original template selects arm64-v8a. No additional CI workflow is provided.
 
 1. Launch each build and verify the requested and actual renderer in logcat.
    A failed renderer initialization is a failure, not an automatic fallback.
-2. Check the visible checkerboard texture and touch marker.
-   Press, drag and release; inspect down/up/cancel logs.
-   The marker tracks one finger; this is not a full multitouch test.
+2. Check the visible checkerboard texture and touch markers. Press, drag,
+   release and cancel multiple contacts (up to 16); verify markers disappear.
+   Inspect the input counters and overflow count in periodic logs.
 3. Rotate the device, then repeatedly switch to Home and back. Verify the
    lifecycle messages, window size and visible checkerboard.
 4. If a render reset event occurs, verify texture recreation. A device-lost
@@ -38,6 +38,29 @@ The original template selects arm64-v8a. No additional CI workflow is provided.
    proof of real context loss; this probe does not force context loss.
 5. Capture `adb logcat -v threadtime` during the test, record the device,
    Android version, backend and exact Git revision. Stop capture with Ctrl+C.
+
+## Performance comparison
+
+Run both builds on the same device, screen mode and orientation for at
+least 60 seconds each, first idle and then with comparable touch activity.
+Both request VSync off and sleep 1 ms after successful presentation.
+Record the actual VSync request result; do not compare unlike settings.
+The probe continuously renders a small checkerboard and active touch markers.
+
+Every two seconds the log contains FPS (successful presents per elapsed
+second), average/max inter-present interval, average CPU wall time for
+render calls including present, touch event queue age, latest touch event
+to present-return age per input frame, active and overflow contact counts,
+process RSS in KiB and SDL outstanding allocation count. No input samples
+means the corresponding zero is not a measured latency. RSS -1 means
+unavailable; SDL allocation count is not bytes and can be unsupported.
+These are app-level measurements, not GPU timestamps, display scanout FPS,
+physical touch-to-photon latency or total GPU memory. Background periods
+and resource resets restart the sample window. The benchmark is a small
+diagnostic workload, not representative of a full game.
+
+Texture recreation after reset is retried up to three consecutive failures;
+unrecoverable device loss exits. No real context-loss injection is provided.
 
 ## Status
 

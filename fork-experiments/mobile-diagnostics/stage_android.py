@@ -23,7 +23,8 @@ def main():
         raise RuntimeError("Unexpected upstream Gradle template")
     text = text.replace("defaultConfig {", "defaultConfig {\n"
         f'        applicationId "org.libsdl.probe.{args.backend}"', 1)
-    text = text.replace('versionName "1.0"', 'versionName "0.2.0"', 1)
+    text = text.replace('versionName "1.0"', 'versionName "0.3.0"', 1)
+    text = text.replace("versionCode 1", "versionCode 3", 1)
     gradle.write_text(text, encoding="utf-8")
     jni = target / "app" / "jni"
     (jni / "CMakeLists.txt").write_text(f'''cmake_minimum_required(VERSION 3.16)

@@ -2,6 +2,7 @@
  * Distributed under the zlib license in ../../LICENSE.txt. */
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_main.h>
+#include <stdio.h>
 
 #ifndef PROBE_RENDERER
 #define PROBE_RENDERER "opengles2"
@@ -65,17 +66,149 @@ static void report(SDL_Window *window, SDL_Renderer *renderer)
     }
 }
 
+#define MAX_CONTACTS 16
+#define REPORT_NS 2000000000ULL
+
+typedef struct {
+    bool active;
+    SDL_TouchID device;
+    SDL_FingerID id;
+    float x, y;
+} Contact;
+
+typedef struct {
+    Uint64 start, last_present, interval_sum, interval_max, render_sum;
+    Uint64 queue_sum, queue_max, input_present_sum, input_present_max;
+    Uint64 latest_input;
+    unsigned frames, intervals, input_events, input_frames, overflow;
+} Metrics;
+
+static void clear_metrics(Metrics *m)
+{
+    SDL_zero(*m);
+    m->start = SDL_GetTicksNS();
+}
+
+static long rss_kib(void)
+{
+    FILE *f = fopen("/proc/self/status", "r");
+    char line[256];
+    long rss = -1;
+    if (!f) return -1;
+    while (fgets(line, sizeof(line), f)) {
+        if (sscanf(line, "VmRSS: %ld kB", &rss) == 1) break;
+    }
+    fclose(f);
+    return rss;
+}
+
+static double milliseconds(Uint64 ns)
+{
+    return (double)ns / 1000000.0;
+}
+
+static void record_input(Metrics *m, Uint64 timestamp)
+{
+    Uint64 now = SDL_GetTicksNS();
+    if (!timestamp || timestamp > now) return;
+    Uint64 latency = now - timestamp;
+    m->queue_sum += latency;
+    if (latency > m->queue_max) m->queue_max = latency;
+    ++m->input_events;
+    if (timestamp > m->latest_input) m->latest_input = timestamp;
+}
+
+static void handle_touch(Contact *contacts, Metrics *m, const SDL_TouchFingerEvent *e)
+{
+    int slot = -1, free_slot = -1;
+    record_input(m, e->timestamp);
+    for (int i = 0; i < MAX_CONTACTS; ++i) {
+        if (contacts[i].active && contacts[i].device == e->touchID &&
+            contacts[i].id == e->fingerID) slot = i;
+        if (!contacts[i].active && free_slot < 0) free_slot = i;
+    }
+    if (e->type == SDL_EVENT_FINGER_DOWN && slot < 0) {
+        slot = free_slot;
+        if (slot < 0) { ++m->overflow; return; }
+        contacts[slot].active = true;
+        contacts[slot].device = e->touchID;
+        contacts[slot].id = e->fingerID;
+    }
+    if (slot < 0) return; /* Never resurrect canceled or unknown contacts. */
+    contacts[slot].x = SDL_clamp(e->x, 0.0f, 1.0f);
+    contacts[slot].y = SDL_clamp(e->y, 0.0f, 1.0f);
+    if (e->type == SDL_EVENT_FINGER_UP || e->type == SDL_EVENT_FINGER_CANCELED)
+        contacts[slot].active = false;
+}
+
+static void record_frame(Metrics *m, Uint64 begin, Uint64 end)
+{
+    if (m->last_present) {
+        Uint64 interval = end - m->last_present;
+        m->interval_sum += interval;
+        if (interval > m->interval_max) m->interval_max = interval;
+        ++m->intervals;
+    }
+    m->last_present = end;
+    m->render_sum += end - begin;
+    ++m->frames;
+    if (m->latest_input && end >= m->latest_input) {
+        Uint64 latency = end - m->latest_input;
+        m->input_present_sum += latency;
+        if (latency > m->input_present_max) m->input_present_max = latency;
+        ++m->input_frames;
+        m->latest_input = 0;
+    }
+}
+
+static void report_metrics(Metrics *m, const Contact *contacts)
+{
+    Uint64 elapsed = SDL_GetTicksNS() - m->start;
+    if (elapsed < REPORT_NS) return;
+    unsigned active = 0;
+    for (int i = 0; i < MAX_CONTACTS; ++i) if (contacts[i].active) ++active;
+    SDL_Log("perf renderer=%s frames=%u fps=%.2f interval_avg_ms=%.3f interval_max_ms=%.3f render_cpu_wall_avg_ms=%.3f",
+            PROBE_RENDERER, m->frames, (double)m->frames * 1000000000.0 / (double)elapsed,
+            m->intervals ? milliseconds(m->interval_sum) / m->intervals : 0.0,
+            milliseconds(m->interval_max),
+            m->frames ? milliseconds(m->render_sum) / m->frames : 0.0);
+    SDL_Log("input events=%u sampled_frames=%u queue_avg_ms=%.3f queue_max_ms=%.3f latest_event_to_present_return_avg_ms=%.3f latest_event_to_present_return_max_ms=%.3f active=%u overflow=%u",
+            m->input_events, m->input_frames,
+            m->input_events ? milliseconds(m->queue_sum) / m->input_events : 0.0,
+            milliseconds(m->queue_max),
+            m->input_frames ? milliseconds(m->input_present_sum) / m->input_frames : 0.0,
+            milliseconds(m->input_present_max), active, m->overflow);
+    SDL_Log("memory process_rss_kib=%ld sdl_allocation_count=%d",
+            rss_kib(), SDL_GetNumAllocations());
+    clear_metrics(m);
+}
+
+static bool draw_frame(SDL_Renderer *renderer, SDL_Texture *texture,
+                       const Contact *contacts, int w, int h)
+{
+    SDL_FRect sample = {12, 12, 96, 96};
+    if (!SDL_SetRenderDrawColor(renderer, 25, 45, 70, 255) ||
+        !SDL_RenderClear(renderer) ||
+        !SDL_RenderTexture(renderer, texture, NULL, &sample)) return false;
+    for (int i = 0; i < MAX_CONTACTS; ++i) {
+        if (!contacts[i].active) continue;
+        SDL_FRect marker = {contacts[i].x * w - 24, contacts[i].y * h - 24, 48, 48};
+        if (!SDL_SetRenderDrawColor(renderer, 255, (Uint8)(70 + i * 10), 60, 255) ||
+            !SDL_RenderFillRect(renderer, &marker)) return false;
+    }
+    return SDL_RenderPresent(renderer);
+}
+
 int main(int argc, char **argv)
 {
     SDL_Window *window = NULL;
     SDL_Renderer *renderer = NULL;
     SDL_Texture *texture = NULL;
     SDL_Event event;
-    bool watch = false, running = true, dirty = true, reset = false;
-    bool was_background = false, finger = false;
-    float x = 0.5f, y = 0.5f;
-    SDL_TouchID touch_id = 0;
-    SDL_FingerID finger_id = 0;
+    Contact contacts[MAX_CONTACTS] = {0};
+    Metrics metrics;
+    bool watch = false, running = true, reset = false, was_background = false;
+    unsigned recovery_failures = 0, render_failures = 0;
     int status = 1;
     (void)argc; (void)argv;
 
@@ -86,29 +219,37 @@ int main(int argc, char **argv)
     for (int i = 0; i < SDL_GetNumRenderDrivers(); ++i)
         SDL_Log("compiled renderer: %s", SDL_GetRenderDriver(i));
 
-    window = SDL_CreateWindow("SDL Android probe 0.2.0", 640, 480,
+    window = SDL_CreateWindow("SDL Android probe 0.3.0", 640, 480,
                               SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
     if (!window) goto failure;
     renderer = SDL_CreateRenderer(window, PROBE_RENDERER);
-    if (!renderer) goto failure; /* No silent backend fallback. */
+    if (!renderer) goto failure;
+    SDL_Log("vsync request=off result=%s", SDL_SetRenderVSync(renderer, 0) ? "ok" : "unsupported");
     texture = make_texture(renderer);
     if (!texture) goto failure;
     report(window, renderer);
+    clear_metrics(&metrics);
 
     while (running) {
         while (SDL_PollEvent(&event)) {
             switch (event.type) {
             case SDL_EVENT_QUIT:
             case SDL_EVENT_WINDOW_CLOSE_REQUESTED: running = false; break;
+            case SDL_EVENT_WILL_ENTER_BACKGROUND:
+            case SDL_EVENT_DID_ENTER_BACKGROUND:
             case SDL_EVENT_DID_ENTER_FOREGROUND:
+                SDL_zeroa(contacts);
+                was_background = true;
+                break;
             case SDL_EVENT_WINDOW_RESIZED:
             case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
             case SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED:
-            case SDL_EVENT_WINDOW_EXPOSED: dirty = true; break;
+                if (!SDL_GetAtomicInt(&background)) report(window, renderer);
+                break;
             case SDL_EVENT_RENDER_TARGETS_RESET:
             case SDL_EVENT_RENDER_DEVICE_RESET:
                 SDL_Log("renderer reset event: %u", (unsigned)event.type);
-                reset = true; dirty = true; break;
+                reset = true; break;
             case SDL_EVENT_RENDER_DEVICE_LOST:
                 SDL_Log("renderer device lost (unrecoverable)");
                 goto cleanup;
@@ -116,23 +257,8 @@ int main(int argc, char **argv)
             case SDL_EVENT_FINGER_MOTION:
             case SDL_EVENT_FINGER_UP:
             case SDL_EVENT_FINGER_CANCELED:
-                if (event.type == SDL_EVENT_FINGER_DOWN && !finger) {
-                    finger = true;
-                    touch_id = event.tfinger.touchID;
-                    finger_id = event.tfinger.fingerID;
-                }
-                if (event.type != SDL_EVENT_FINGER_MOTION)
-                    SDL_Log("touch event=%u device=%lld finger=%lld x=%.3f y=%.3f pressure=%.3f",
-                            (unsigned)event.type, (long long)event.tfinger.touchID,
-                            (long long)event.tfinger.fingerID, (double)event.tfinger.x,
-                            (double)event.tfinger.y, (double)event.tfinger.pressure);
-                if (finger && touch_id == event.tfinger.touchID &&
-                    finger_id == event.tfinger.fingerID) {
-                    x = event.tfinger.x; y = event.tfinger.y;
-                    if (event.type == SDL_EVENT_FINGER_UP ||
-                        event.type == SDL_EVENT_FINGER_CANCELED) finger = false;
-                    dirty = true;
-                }
+                if (!SDL_GetAtomicInt(&background))
+                    handle_touch(contacts, &metrics, &event.tfinger);
                 break;
             default: break;
             }
@@ -140,44 +266,48 @@ int main(int argc, char **argv)
         if (!running) break;
         if (SDL_GetAtomicInt(&background)) {
             was_background = true;
-            finger = false;
+            SDL_zeroa(contacts);
             SDL_Delay(50);
             continue;
         }
         if (was_background) {
             was_background = false;
-            dirty = true;
+            clear_metrics(&metrics);
+            render_failures = 0;
             report(window, renderer);
         }
         if (reset) {
-            SDL_DestroyTexture(texture);
+            if (texture) { SDL_DestroyTexture(texture); texture = NULL; }
             texture = make_texture(renderer);
-            if (!texture) goto failure;
+            if (!texture) {
+                SDL_Log("texture recovery failed: %s", SDL_GetError());
+                if (++recovery_failures >= 3) goto failure;
+                SDL_Delay(100);
+                continue;
+            }
             reset = false;
+            recovery_failures = 0;
+            render_failures = 0;
+            clear_metrics(&metrics);
             SDL_Log("diagnostic texture recreated");
         }
-        if (dirty) {
-            int w, h;
-            if (!SDL_GetRenderOutputSize(renderer, &w, &h)) goto failure;
-            if (w > 0 && h > 0) {
-                SDL_FRect sample = { 12, 12, 96, 96 };
-                SDL_FRect marker = { x * w - 24, y * h - 24, 48, 48 };
-                if (!SDL_SetRenderDrawColor(renderer, 25, 45, 70, 255) ||
-                    !SDL_RenderClear(renderer) ||
-                    !SDL_RenderTexture(renderer, texture, NULL, &sample) ||
-                    !SDL_SetRenderDrawColor(renderer, 255, 185, 60, 255) ||
-                    (finger && !SDL_RenderFillRect(renderer, &marker)) ||
-                    !SDL_RenderPresent(renderer)) {
-                    SDL_Log("render failed: %s", SDL_GetError());
-                    /* A pending lifecycle transition can temporarily invalidate output.
-                       Retry on subsequent events rather than claiming recovery. */
-                    if (!SDL_GetAtomicInt(&background)) goto failure;
-                } else {
-                    dirty = false;
-                }
-            }
+        int w, h;
+        if (!SDL_GetRenderOutputSize(renderer, &w, &h)) {
+            if (SDL_GetAtomicInt(&background)) continue;
+            goto failure;
         }
-        SDL_Delay(16);
+        if (w <= 0 || h <= 0) { clear_metrics(&metrics); SDL_Delay(50); continue; }
+        Uint64 begin = SDL_GetTicksNS();
+        if (!draw_frame(renderer, texture, contacts, w, h)) {
+            SDL_Log("render failed: %s", SDL_GetError());
+            if (!SDL_GetAtomicInt(&background) && ++render_failures >= 3) goto failure;
+            SDL_Delay(100);
+            continue; /* Pump pending lifecycle or reset events before retrying. */
+        }
+        render_failures = 0;
+        record_frame(&metrics, begin, SDL_GetTicksNS());
+        report_metrics(&metrics, contacts);
+        SDL_Delay(1); /* Explicit pacing; not an unrestricted GPU benchmark. */
     }
     status = 0;
     goto cleanup;
