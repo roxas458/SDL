@@ -1,0 +1,45 @@
+"""Stage a standalone fork-only SDL Android diagnostic project."""
+import argparse
+from pathlib import Path
+import shutil
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("backend", choices=("opengles2", "vulkan"))
+    args = parser.parse_args()
+    here = Path(__file__).resolve().parent
+    root = here.parents[1]
+    source = root / "android-project"
+    target = root / "build-mobile-probe" / args.backend
+    if target.exists():
+        parser.error(f"{target} already exists; move it aside before staging again")
+    if not (source / "app" / "build.gradle").is_file():
+        parser.error("SDL Android template not found")
+    shutil.copytree(source, target, ignore=shutil.ignore_patterns(
+        ".gradle", ".cxx", "build", "local.properties", "SDL"))
+    gradle = target / "app" / "build.gradle"
+    text = gradle.read_text(encoding="utf-8")
+    if text.count("defaultConfig {") != 1:
+        raise RuntimeError("Unexpected upstream Gradle template")
+    text = text.replace("defaultConfig {", "defaultConfig {\n"
+        f'        applicationId "org.libsdl.probe.{args.backend}"', 1)
+    text = text.replace('versionName "1.0"', 'versionName "0.2.0"', 1)
+    gradle.write_text(text, encoding="utf-8")
+    jni = target / "app" / "jni"
+    (jni / "CMakeLists.txt").write_text(f'''cmake_minimum_required(VERSION 3.16)
+project(SDLAndroidProbe LANGUAGES C CXX)
+set(SDL_SHARED ON CACHE BOOL "" FORCE)
+set(SDL_STATIC OFF CACHE BOOL "" FORCE)
+set(SDL_VULKAN ON CACHE BOOL "" FORCE)
+set(SDL_RENDER_VULKAN ON CACHE BOOL "" FORCE)
+add_subdirectory("../../../.." "${{CMAKE_CURRENT_BINARY_DIR}}/SDL")
+add_library(main SHARED "../../../../fork-experiments/mobile-diagnostics/android_probe.c")
+target_compile_features(main PRIVATE c_std_99)
+target_compile_definitions(main PRIVATE PROBE_RENDERER=\\\"{args.backend}\\\")
+target_link_libraries(main PRIVATE SDL3::SDL3)
+''', encoding="utf-8")
+    print(f"Staged {args.backend}: {target}")
+    print("Run gradlew -PBUILD_WITH_CMAKE assembleDebug in that directory.")
+
+if __name__ == "__main__":
+    main()
