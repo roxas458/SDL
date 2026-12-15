@@ -3,6 +3,7 @@
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_main.h>
 #include <stdio.h>
+#include "system_probe.h"
 
 #ifndef PROBE_RENDERER
 #define PROBE_RENDERER "opengles2"
@@ -178,8 +179,9 @@ static void report_metrics(Metrics *m, const Contact *contacts)
             milliseconds(m->queue_max),
             m->input_frames ? milliseconds(m->input_present_sum) / m->input_frames : 0.0,
             milliseconds(m->input_present_max), active, m->overflow);
-    SDL_Log("memory process_rss_kib=%ld sdl_allocation_count=%d",
-            rss_kib(), SDL_GetNumAllocations());
+    long rss = rss_kib();
+    SDL_Log("memory process_rss_kib=%ld sdl_allocation_count=%d", rss, SDL_GetNumAllocations());
+    system_probe_graphics(m->frames, (unsigned)((double)m->frames * 1000000000000.0 / (double)elapsed), rss);
     clear_metrics(m);
 }
 
@@ -207,7 +209,7 @@ int main(int argc, char **argv)
     SDL_Event event;
     Contact contacts[MAX_CONTACTS] = {0};
     Metrics metrics;
-    bool watch = false, running = true, reset = false, was_background = false;
+    bool system_started = false, watch = false, running = true, reset = false, was_background = false;
     unsigned recovery_failures = 0, render_failures = 0;
     int status = 1;
     (void)argc; (void)argv;
@@ -219,7 +221,7 @@ int main(int argc, char **argv)
     for (int i = 0; i < SDL_GetNumRenderDrivers(); ++i)
         SDL_Log("compiled renderer: %s", SDL_GetRenderDriver(i));
 
-    window = SDL_CreateWindow("SDL Android probe 0.3.0", 640, 480,
+    window = SDL_CreateWindow("SDL Android probe 0.4.0", 640, 480,
                               SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
     if (!window) goto failure;
     renderer = SDL_CreateRenderer(window, PROBE_RENDERER);
@@ -228,10 +230,14 @@ int main(int argc, char **argv)
     texture = make_texture(renderer);
     if (!texture) goto failure;
     report(window, renderer);
+    system_probe_init();
+    system_started = true;
     clear_metrics(&metrics);
 
     while (running) {
         while (SDL_PollEvent(&event)) {
+            system_probe_background(SDL_GetAtomicInt(&background) != 0);
+            system_probe_event(&event);
             switch (event.type) {
             case SDL_EVENT_QUIT:
             case SDL_EVENT_WINDOW_CLOSE_REQUESTED: running = false; break;
@@ -264,6 +270,7 @@ int main(int argc, char **argv)
             }
         }
         if (!running) break;
+        system_probe_background(SDL_GetAtomicInt(&background) != 0);
         if (SDL_GetAtomicInt(&background)) {
             was_background = true;
             SDL_zeroa(contacts);
@@ -307,6 +314,7 @@ int main(int argc, char **argv)
         render_failures = 0;
         record_frame(&metrics, begin, SDL_GetTicksNS());
         report_metrics(&metrics, contacts);
+        system_probe_tick();
         SDL_Delay(1); /* Explicit pacing; not an unrestricted GPU benchmark. */
     }
     status = 0;
@@ -314,6 +322,7 @@ int main(int argc, char **argv)
 failure:
     SDL_Log("probe failed: %s", SDL_GetError());
 cleanup:
+    if (system_started) system_probe_quit();
     if (watch) SDL_RemoveEventWatch(lifecycle, NULL);
     if (texture) SDL_DestroyTexture(texture);
     if (renderer) SDL_DestroyRenderer(renderer);

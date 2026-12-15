@@ -1,4 +1,4 @@
-# Android diagnostics 0.3.0
+# Android diagnostics 0.4.0
 
 Independent AI-assisted fork-only experiment; not for upstream submission.
 The original SDL implementation, Java glue and Android template remain unchanged.
@@ -61,6 +61,33 @@ diagnostic workload, not representative of a full game.
 
 Texture recreation after reset is retried up to three consecutive failures;
 unrecoverable device loss exits. No real context-loss injection is provided.
+
+## Audio, gamepad and system validation
+
+- Tap the upper-left 20% of the screen or press the west face button on a
+  mapped gamepad to enqueue a quiet, 120 ms test tone (no microphone access).
+  Use a comfortable device volume. Playback is not continuous.
+- Compare default audio output before and after Home/resume. The queue size,
+  estimated queued input duration, device buffer period and enqueue-call
+  duration are not physical output latency. The queue is sampled every two
+  seconds, so short tones may drain between samples.
+- Connect a mapped gamepad via Android Bluetooth or USB. Test stick movement,
+  triggers, buttons, disconnect and reconnect. Up to 16 mapped gamepads are
+  tracked; unmapped joysticks are not covered. The reported connection state
+  depends on SDL/backend support, not independent transport detection.
+- Press the south face button to request a brief controller rumble. Check
+  whether vibration is physically felt. Unsupported hardware is logged;
+  controller rumble is not phone vibration or advanced haptic effects.
+- Check battery percent/state and compare to Android settings. Unknown values
+  are -1 where provided by SDL. RAM is total system memory, not free memory.
+- JSON snapshot report.json is written in SDL_GetPrefPath, announced in
+  logcat, every two seconds in foreground and on normal exit. Use Android
+  Studio Device Explorer or adb run-as with the matching debug package to
+  retrieve it. The temporary file is renamed over the previous snapshot.
+  No microphone, network or shared-storage permission is added. No history
+  or raw identifiers are stored. Graphics FPS is in thousandths of FPS.
+- Check report validity using python -m json.tool report.json. Repeat
+  both renderers, audio outputs, supported gamepads and lifecycle transitions.
 
 ## Status
 
