@@ -2,7 +2,8 @@
 #ifndef SYSTEM_PROBE_H
 #define SYSTEM_PROBE_H
 #include <SDL3/SDL.h>
-void system_probe_init(void);
+#include "runtime_probe.h"
+void system_probe_init(ProbeRuntime *runtime);
 void system_probe_event(const SDL_Event *event);
 void system_probe_tick(void);
 void system_probe_background(bool paused);
